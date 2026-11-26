@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import sqlite3
+import tempfile
 import threading
 from typing import Any
 
@@ -800,7 +801,17 @@ def test_update_id_and_chat_id_64bit_bounds_and_cli_overflow_rejection(
             content="Fault E-404: Check spindle coolant flow.",
         )
 
-        # Boundary max 2**63 - 1 is valid; negative chat_id down to -2**63 is valid.
+        # Boundary max 2**63 - 1 and 0 are valid; negative chat_id down to -2**63 is valid.
+        zero_res = handle_telegram_update(
+            {
+                "update_id": 0,
+                "message": {"chat": {"id": 0}, "text": "CNC-402 fault E-404"},
+            },
+            store,
+        )
+        assert zero_res["status"] == "processed"
+        assert zero_res["update_id"] == 0
+
         valid_res = handle_telegram_update(
             {
                 "update_id": max_sqlite_int,
@@ -813,6 +824,15 @@ def test_update_id_and_chat_id_64bit_bounds_and_cli_overflow_rejection(
         )
         assert valid_res["status"] == "processed"
         assert valid_res["update_id"] == max_sqlite_int
+
+        max_chat_res = handle_telegram_update(
+            {
+                "update_id": max_sqlite_int - 1,
+                "message": {"chat": {"id": max_sqlite_int}, "text": "CNC-402 fault E-404"},
+            },
+            store,
+        )
+        assert max_chat_res["status"] == "processed"
 
         # Out-of-range update_id and chat_id raise ValueError in handler and store.ingest_log.
         for bad_uid in (-1, max_sqlite_int + 1):
@@ -928,3 +948,79 @@ def test_rag_standard_tag_isolation_with_unlisted_equipment() -> None:
         matched = answer_query(store, "IEC-61508 check on AGV-12")
         assert matched["refused"] is False
         assert matched["citations"] == ["[MAN-AGV12#sec-3.0]"]
+
+
+def test_unicode_homoglyph_zero_width_nfd_nfkc_boundaries() -> None:
+    with MaintenanceStore(":memory:") as store:
+        store.index_manual_chunk(
+            manual_id="MAN-CNC402",
+            section="sec-4.2",
+            equipment_model="CNC-402",
+            content="Fault E-404 (Spindle Overheat): Check coolant flow and fan relay K4.",
+        )
+
+        # Zero-width, NFD decomposed accent, and NFKC fullwidth characters normalize cleanly.
+        for text in (
+            "CNC\u200b-402 fault E\u200b-404",
+            "Alarma CNC-402 co\u0301digo E-404",
+            "\uff23\uff2e\uff23\uff0d\uff14\uff10\uff12 fault \uff25\uff0d\uff14\uff10\uff14",
+        ):
+            fields = extract_maintenance_fields(text)
+            assert fields["equipment_id"] == "CNC-402"
+            assert fields["fault_code"] == "E-404"
+            res = answer_query(store, text)
+            assert res["refused"] is False
+            assert res["citations"] == ["[MAN-CNC402#sec-4.2]"]
+
+        # Cyrillic homoglyph and Unicode Cf bypasses must NOT cross-match ASCII CNC-402.
+        for bad_query in (
+            "\u0421N\u0421-402 fault E-404",
+            "\u0421N\u0421\u200e-402 spindle overheat",
+            "TURB\u00ad-402 spindle overheat",
+        ):
+            homoglyph_res = answer_query(store, bad_query)
+            assert homoglyph_res["refused"] is True
+            assert homoglyph_res["citations"] == []
+            assert homoglyph_res["answer"].startswith("INSUFFICIENT_EVIDENCE")
+
+
+def test_16_thread_wal_stress_and_win_tempdir_cleanup() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        db_file = tmp_dir / "wal_16t.db"
+        with MaintenanceStore(db_file) as seed:
+            seed.index_manual_chunk(
+                manual_id="MAN-CNC402",
+                section="sec-4.2",
+                equipment_model="CNC-402",
+                content="Fault E-404: Spindle overheat coolant check.",
+            )
+
+        barrier = threading.Barrier(16)
+
+        def worker(tid: int) -> tuple[bool, bool]:
+            with MaintenanceStore(db_file) as w_store:
+                barrier.wait(timeout=10.0)
+                u_res = handle_telegram_update(
+                    {
+                        "update_id": 10_000 + tid,
+                        "message": {"chat": {"id": tid}, "text": "CNC-402 fault E-404"},
+                    },
+                    w_store,
+                )
+                s_res = handle_telegram_update(
+                    {
+                        "update_id": 99_999,
+                        "message": {"chat": {"id": tid}, "text": "CNC-402 fault E-404"},
+                    },
+                    w_store,
+                )
+                return (not u_res["deduplicated"], not s_res["deduplicated"])
+
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            outcomes = list(pool.map(worker, range(16)))
+
+        assert sum(1 for u, _ in outcomes if u) == 16
+        assert sum(1 for _, s in outcomes if s) == 1
+
+    assert not tmp_dir.exists()

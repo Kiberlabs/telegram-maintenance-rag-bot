@@ -14,6 +14,7 @@ from maintenance_rag.extractor import (
     _NON_EQUIPMENT_PREFIXES,
     _normalize_code,
     _normalize_equipment_id,
+    _strip_format_chars,
     extract_maintenance_fields,
 )
 
@@ -62,7 +63,8 @@ _STOPWORDS = frozenset({
 })
 
 _NON_EQUIPMENT_TAGS = _NON_EQUIPMENT_PREFIXES
-_FREE_TEXT_EQUIPMENT_RE = re.compile(r"\b([A-Za-z]{2,10}[-_]\d{1,5}[A-Za-z0-9]*)\b")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff\u00ad]")
+_FREE_TEXT_EQUIPMENT_RE = re.compile(r"\b([^\W\d_]{2,10}[-_]\d{1,5}[A-Za-z0-9]*)\b")
 _MANUAL_ID_RE = re.compile(r"(?i)\b(MAN[-_][A-Za-z0-9]{2,20}(?:[-_][A-Za-z0-9]{1,10})?)\b")
 _MAX_QUERY_TOKENS = 32
 _MAX_SNIPPET_CHARS = 220
@@ -73,14 +75,14 @@ INSUFFICIENT_EVIDENCE_MESSAGE = (
 
 
 def _strip_accents(text: str) -> str:
-    decomposed = unicodedata.normalize("NFKD", text)
+    decomposed = unicodedata.normalize("NFKD", _strip_format_chars(text))
     return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
 
 
 def _contains_identifier(folded_text: str, identifier: str) -> bool:
     """Match an equipment or fault identifier on alphanumeric token boundaries."""
     folded_id = _strip_accents(identifier).lower()
-    segments = re.findall(r"[a-z]+|[0-9]+", folded_id)
+    segments = re.findall(r"[^\W\d_]+|[0-9]+", folded_id)
     if not segments:
         return False
     pattern = r"(?<![a-z0-9])" + r"[-_\s]*".join(re.escape(seg) for seg in segments) + r"(?![a-z0-9])"
@@ -248,7 +250,13 @@ def answer_query(
         raise ValueError("top_k must be an integer")
     safe_top_k = max(1, min(top_k, 50))
 
-    raw_query = query if query is not None else (query_text or "")
+    raw_query = unicodedata.normalize("NFKC", _strip_format_chars(query if query is not None else (query_text or "")))
+    if equipment_id is not None:
+        equipment_id = unicodedata.normalize("NFKC", _strip_format_chars(equipment_id))
+    if fault_code is not None:
+        fault_code = unicodedata.normalize("NFKC", _strip_format_chars(fault_code))
+    if symptom is not None:
+        symptom = unicodedata.normalize("NFKC", _strip_format_chars(symptom))
     parts = [
         part.strip()
         for part in (equipment_id, fault_code, symptom, raw_query)

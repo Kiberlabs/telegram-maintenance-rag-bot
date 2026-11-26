@@ -77,6 +77,7 @@ _KNOWN_EQUIPMENT_RE = re.compile(
 _FALLBACK_EQUIPMENT_RE = re.compile(r"\b([A-Z]{2,8}[-_]\d{1,5}[A-Z0-9]*)\b")
 
 _LEADING_TAG_RE = re.compile(r"^(?:\[[^\]]+\]\s*)+")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff\u00ad]")
 
 _CRITICAL_RE = re.compile(
     r"\b(critical|emergency|shutdown|stopped|trip(?:ped)?|fire|smoke|hazard|"
@@ -92,8 +93,12 @@ _LOW_RE = re.compile(
 )
 
 
+def _strip_format_chars(text: str) -> str:
+    return "".join(ch for ch in _ZERO_WIDTH_RE.sub("", text) if unicodedata.category(ch) != "Cf")
+
+
 def _strip_accents(text: str) -> str:
-    decomposed = unicodedata.normalize("NFKD", text)
+    decomposed = unicodedata.normalize("NFKD", _strip_format_chars(text))
     return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
 
 
@@ -184,7 +189,7 @@ def extract_maintenance_fields(text: str) -> dict[str, str]:
     if not isinstance(text, str):
         raise TypeError("text must be a string")
 
-    clean_text = text.replace("\x00", "")
+    clean_text = unicodedata.normalize("NFKC", _strip_format_chars(text.replace("\x00", "")))
     if not clean_text.strip():
         return {
             "equipment_id": "UNKNOWN",
