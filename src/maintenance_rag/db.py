@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 import random
 import sqlite3
 import threading
 import time
-from typing import Any, Iterator
+from typing import Any, Iterable, Sequence
 import weakref
 
 _SQLITE_IN_BATCH_SIZE = 500
@@ -68,6 +68,59 @@ CREATE TRIGGER IF NOT EXISTS manual_chunks_au AFTER UPDATE ON manual_chunks BEGI
 END;
 """
 
+_SCHEMA_OBJECT_COUNT = 6
+_SCHEMA_CHECK_SQL = (
+    "SELECT COUNT(*) FROM sqlite_master WHERE name IN ("
+    "'maintenance_logs','manual_chunks','manual_chunks_fts',"
+    "'manual_chunks_ai','manual_chunks_ad','manual_chunks_au');"
+)
+_SCHEMA_TX_SQL = f"BEGIN IMMEDIATE;\n{SCHEMA_SQL}\nCOMMIT;\n"
+
+_INSERT_LOG_SQL = (
+    "INSERT INTO maintenance_logs ("
+    "update_id, chat_id, username, equipment_id, fault_code, symptom, severity, raw_text, created_at"
+    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+    "ON CONFLICT(update_id) DO NOTHING;"
+)
+
+_SELECT_LOG_SQL = (
+    "SELECT update_id, chat_id, username, equipment_id, fault_code, symptom, severity, raw_text, created_at "
+    "FROM maintenance_logs WHERE update_id = ?;"
+)
+
+_UPSERT_CHUNK_SQL = (
+    "INSERT INTO manual_chunks (manual_id, section, equipment_model, content) "
+    "VALUES (?, ?, ?, ?) "
+    "ON CONFLICT(manual_id, section) DO UPDATE SET "
+    "equipment_model = excluded.equipment_model, content = excluded.content;"
+)
+
+_UPSERT_CHUNK_RETURNING_SQL = (
+    "INSERT INTO manual_chunks (manual_id, section, equipment_model, content) "
+    "VALUES (?, ?, ?, ?) "
+    "ON CONFLICT(manual_id, section) DO UPDATE SET "
+    "equipment_model = excluded.equipment_model, content = excluded.content "
+    "RETURNING chunk_id;"
+)
+
+_SEARCH_CHUNKS_SQL = (
+    "SELECT c.chunk_id, c.manual_id, c.section, c.equipment_model, c.content, "
+    "bm25(manual_chunks_fts, 1.0, 1.5, 2.0, 1.0) AS score "
+    "FROM manual_chunks_fts "
+    "JOIN manual_chunks AS c ON c.chunk_id = manual_chunks_fts.rowid "
+    "WHERE manual_chunks_fts MATCH ? "
+    "ORDER BY score ASC, c.chunk_id ASC "
+    "LIMIT ?;"
+)
+
+_VERIFY_ONE_CHUNK_SQL = "SELECT 1 FROM manual_chunks WHERE chunk_id = ? LIMIT 1;"
+
+
+@lru_cache(maxsize=64)
+def _verify_chunk_ids_sql(count: int) -> str:
+    placeholders = ",".join("?" * count)
+    return f"SELECT COUNT(*) FROM manual_chunks WHERE chunk_id IN ({placeholders});"
+
 
 def _is_lock_error(exc: sqlite3.OperationalError) -> bool:
     msg = str(exc).lower()
@@ -82,8 +135,68 @@ def _safe_close(conn: sqlite3.Connection | None) -> None:
             pass
 
 
+class _TransactionContext:
+    """Lightweight slots-based reentrant transaction context manager."""
+
+    __slots__ = ("_store", "_is_outer")
+
+    def __init__(self, store: MaintenanceStore) -> None:
+        self._store = store
+        self._is_outer = False
+
+    def __enter__(self) -> sqlite3.Connection:
+        store = self._store
+        store._lock.acquire()
+        try:
+            conn = store._require_conn()
+            is_outer = store._tx_depth == 0
+            if is_outer:
+                for attempt in range(_TX_MAX_ATTEMPTS):
+                    try:
+                        conn.execute("BEGIN IMMEDIATE;")
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if not _is_lock_error(exc) or attempt == _TX_MAX_ATTEMPTS - 1:
+                            raise
+                        time.sleep(0.02 + random.uniform(0.0, 0.03))
+            self._is_outer = is_outer
+            store._tx_depth += 1
+            return conn
+        except BaseException:
+            store._lock.release()
+            raise
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        store = self._store
+        try:
+            store._tx_depth -= 1
+            if self._is_outer:
+                conn = store._conn
+                if conn is not None:
+                    if exc_type is not None:
+                        try:
+                            conn.execute("ROLLBACK;")
+                        except Exception:
+                            pass
+                    else:
+                        conn.execute("COMMIT;")
+        finally:
+            store._lock.release()
+
+
 class MaintenanceStore:
     """Thread-safe SQLite WAL + FTS5 store with one persistent connection per instance."""
+
+    __slots__ = (
+        "_is_memory",
+        "db_path",
+        "_lock",
+        "_closed",
+        "_tx_depth",
+        "_conn",
+        "_finalizer",
+        "__weakref__",
+    )
 
     def __init__(self, db_path: str | Path = ":memory:") -> None:
         raw_path = str(db_path)
@@ -109,7 +222,6 @@ class MaintenanceStore:
                     isolation_level=None,
                     check_same_thread=False,
                 )
-                conn.row_factory = sqlite3.Row
                 # Must configure busy_timeout BEFORE checking/switching journal_mode=WAL.
                 conn.execute("PRAGMA busy_timeout=5000;")
                 if not self._is_memory:
@@ -119,7 +231,13 @@ class MaintenanceStore:
                         conn.execute("PRAGMA journal_mode=WAL;")
                 conn.execute("PRAGMA synchronous=NORMAL;")
                 conn.execute("PRAGMA foreign_keys=ON;")
-                conn.executescript(SCHEMA_SQL)
+                conn.execute("PRAGMA temp_store=MEMORY;")
+                if self._is_memory:
+                    conn.executescript(_SCHEMA_TX_SQL)
+                else:
+                    schema_row = conn.execute(_SCHEMA_CHECK_SQL).fetchone()
+                    if schema_row is None or int(schema_row[0]) < _SCHEMA_OBJECT_COUNT:
+                        conn.executescript(_SCHEMA_TX_SQL)
                 return conn
             except sqlite3.OperationalError as exc:
                 _safe_close(conn)
@@ -148,35 +266,8 @@ class MaintenanceStore:
             row = conn.execute("PRAGMA busy_timeout;").fetchone()
             return int(row[0]) if row else 0
 
-    @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
-        with self._lock:
-            conn = self._require_conn()
-            is_outer = self._tx_depth == 0
-            if is_outer:
-                for attempt in range(_TX_MAX_ATTEMPTS):
-                    try:
-                        conn.execute("BEGIN IMMEDIATE;")
-                        break
-                    except sqlite3.OperationalError as exc:
-                        if not _is_lock_error(exc) or attempt == _TX_MAX_ATTEMPTS - 1:
-                            raise
-                        time.sleep(0.02 + random.uniform(0.0, 0.03))
-            self._tx_depth += 1
-            try:
-                yield conn
-            except BaseException:
-                self._tx_depth -= 1
-                if is_outer:
-                    try:
-                        conn.execute("ROLLBACK;")
-                    except Exception:
-                        pass
-                raise
-            else:
-                self._tx_depth -= 1
-                if is_outer:
-                    conn.execute("COMMIT;")
+    def transaction(self) -> _TransactionContext:
+        return _TransactionContext(self)
 
     def ingest_log(
         self,
@@ -206,56 +297,84 @@ class MaintenanceStore:
             raise ValueError("chat_id must be a 64-bit signed integer")
 
         ts = created_at or datetime.now(timezone.utc).isoformat()
-        with self.transaction() as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO maintenance_logs (
-                    update_id,
-                    chat_id,
-                    username,
-                    equipment_id,
-                    fault_code,
-                    symptom,
-                    severity,
-                    raw_text,
-                    created_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(update_id) DO NOTHING;
-                """,
-                (
-                    update_id,
-                    chat_id,
-                    username,
-                    equipment_id,
-                    fault_code,
-                    symptom,
-                    severity,
-                    raw_text,
-                    ts,
-                ),
-            )
-            inserted = cur.rowcount > 0
-            row = conn.execute(
-                """
-                SELECT
-                    update_id,
-                    chat_id,
-                    username,
-                    equipment_id,
-                    fault_code,
-                    symptom,
-                    severity,
-                    raw_text,
-                    created_at
-                FROM maintenance_logs
-                WHERE update_id = ?;
-                """,
-                (update_id,),
-            ).fetchone()
+        params = (
+            update_id,
+            chat_id,
+            username,
+            equipment_id,
+            fault_code,
+            symptom,
+            severity,
+            raw_text,
+            ts,
+        )
+        with self._lock:
+            conn = self._require_conn()
+            if self._tx_depth == 0:
+                cur: sqlite3.Cursor | None = None
+                for attempt in range(_TX_MAX_ATTEMPTS):
+                    try:
+                        cur = conn.execute(_INSERT_LOG_SQL, params)
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if not _is_lock_error(exc) or attempt == _TX_MAX_ATTEMPTS - 1:
+                            raise
+                        time.sleep(0.02 + random.uniform(0.0, 0.03))
+                assert cur is not None
+            else:
+                cur = conn.execute(_INSERT_LOG_SQL, params)
+
+            if cur.rowcount > 0:
+                return True, {
+                    "update_id": update_id,
+                    "chat_id": chat_id,
+                    "username": username,
+                    "equipment_id": equipment_id,
+                    "fault_code": fault_code,
+                    "symptom": symptom,
+                    "severity": severity,
+                    "raw_text": raw_text,
+                    "created_at": ts,
+                }
+            row = conn.execute(_SELECT_LOG_SQL, (update_id,)).fetchone()
             if row is None:
                 raise RuntimeError(f"Failed to read maintenance_log for update_id={update_id}")
-            return inserted, dict(row)
+            return False, {
+                "update_id": row[0],
+                "chat_id": row[1],
+                "username": row[2],
+                "equipment_id": row[3],
+                "fault_code": row[4],
+                "symptom": row[5],
+                "severity": row[6],
+                "raw_text": row[7],
+                "created_at": row[8],
+            }
+
+    def ingest_logs(self, rows: Sequence[tuple[Any, ...]]) -> int:
+        """Batch-insert maintenance logs inside a single WAL transaction via executemany."""
+        if not rows:
+            return 0
+        default_ts = datetime.now(timezone.utc).isoformat()
+        params: list[tuple[Any, ...]] = []
+        for item in rows:
+            if len(item) == 8:
+                uid, cid, user, eq_id, fcode, symp, sev, raw = item
+                ts = default_ts
+            elif len(item) == 9:
+                uid, cid, user, eq_id, fcode, symp, sev, raw, ts = item
+                if not ts:
+                    ts = default_ts
+            else:
+                raise ValueError("Each log row must have 8 or 9 fields")
+            if isinstance(uid, bool) or not isinstance(uid, int) or uid < 0 or uid > _MAX_SQLITE_INT:
+                raise ValueError("update_id must be a non-negative 64-bit signed integer")
+            if isinstance(cid, bool) or not isinstance(cid, int) or cid < _MIN_SQLITE_INT or cid > _MAX_SQLITE_INT:
+                raise ValueError("chat_id must be a 64-bit signed integer")
+            params.append((uid, cid, user, eq_id, fcode, symp, sev, raw, ts))
+        with self.transaction() as conn:
+            cur = conn.executemany(_INSERT_LOG_SQL, params)
+            return int(cur.rowcount)
 
     def index_manual_chunk(
         self,
@@ -264,73 +383,96 @@ class MaintenanceStore:
         content: str,
         equipment_model: str = "",
     ) -> int:
-        clean_manual = manual_id.replace("\x00", "").strip()
-        clean_section = section.replace("\x00", "").strip()
-        clean_content = content.replace("\x00", "").strip()
-        clean_model = equipment_model.replace("\x00", "").strip()
+        clean_manual = (manual_id if "\x00" not in manual_id else manual_id.replace("\x00", "")).strip()
+        clean_section = (section if "\x00" not in section else section.replace("\x00", "")).strip()
+        clean_content = (content if "\x00" not in content else content.replace("\x00", "")).strip()
+        clean_model = (equipment_model if "\x00" not in equipment_model else equipment_model.replace("\x00", "")).strip()
         if not clean_manual or not clean_section or not clean_content:
             raise ValueError("manual_id, section, and content must be non-empty strings")
 
-        with self.transaction() as conn:
-            conn.execute(
-                """
-                INSERT INTO manual_chunks (manual_id, section, equipment_model, content)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(manual_id, section) DO UPDATE SET
-                    equipment_model = excluded.equipment_model,
-                    content = excluded.content;
-                """,
-                (clean_manual, clean_section, clean_model, clean_content),
-            )
-            row = conn.execute(
-                """
-                SELECT chunk_id
-                FROM manual_chunks
-                WHERE manual_id = ? AND section = ?;
-                """,
-                (clean_manual, clean_section),
-            ).fetchone()
+        params = (clean_manual, clean_section, clean_model, clean_content)
+        with self._lock:
+            conn = self._require_conn()
+            if self._tx_depth == 0:
+                row = None
+                for attempt in range(_TX_MAX_ATTEMPTS):
+                    try:
+                        row = conn.execute(_UPSERT_CHUNK_RETURNING_SQL, params).fetchone()
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if not _is_lock_error(exc) or attempt == _TX_MAX_ATTEMPTS - 1:
+                            raise
+                        time.sleep(0.02 + random.uniform(0.0, 0.03))
+            else:
+                row = conn.execute(_UPSERT_CHUNK_RETURNING_SQL, params).fetchone()
             if row is None:
                 raise RuntimeError("Failed to retrieve chunk_id after indexing")
-            return int(row["chunk_id"])
+            return int(row[0])
 
-    def search_manual_chunks(self, fts_expr: str, limit: int = 15) -> list[dict[str, Any]]:
-        if not fts_expr.strip():
+    def index_manual_chunks(self, chunks: Iterable[tuple[str, str, str] | tuple[str, str, str, str]]) -> int:
+        """Batch-upsert manual chunks inside one WAL + FTS5 transaction via executemany."""
+        params: list[tuple[str, str, str, str]] = []
+        for chunk in chunks:
+            if len(chunk) == 3:
+                manual_id, section, content = chunk
+                equipment_model = ""
+            elif len(chunk) == 4:
+                manual_id, section, content, equipment_model = chunk
+            else:
+                raise ValueError("Each chunk must be (manual_id, section, content[, equipment_model])")
+            clean_manual = (manual_id if "\x00" not in manual_id else manual_id.replace("\x00", "")).strip()
+            clean_section = (section if "\x00" not in section else section.replace("\x00", "")).strip()
+            clean_content = (content if "\x00" not in content else content.replace("\x00", "")).strip()
+            clean_model = (
+                equipment_model if "\x00" not in equipment_model else equipment_model.replace("\x00", "")
+            ).strip()
+            if not clean_manual or not clean_section or not clean_content:
+                raise ValueError("manual_id, section, and content must be non-empty strings")
+            params.append((clean_manual, clean_section, clean_model, clean_content))
+
+        if not params:
+            return 0
+        with self.transaction() as conn:
+            conn.executemany(_UPSERT_CHUNK_SQL, params)
+            return len(params)
+
+    def _search_manual_chunks_tuples(self, fts_expr: str, limit: int = 15) -> list[tuple[Any, ...]]:
+        if not fts_expr or fts_expr.isspace():
             return []
         safe_limit = max(1, min(int(limit), 100))
         with self._lock:
             conn = self._require_conn()
-            rows = conn.execute(
-                """
-                SELECT
-                    c.chunk_id,
-                    c.manual_id,
-                    c.section,
-                    c.equipment_model,
-                    c.content,
-                    bm25(manual_chunks_fts, 1.0, 1.5, 2.0, 1.0) AS score
-                FROM manual_chunks_fts
-                JOIN manual_chunks AS c
-                    ON c.chunk_id = manual_chunks_fts.rowid
-                WHERE manual_chunks_fts MATCH ?
-                ORDER BY score ASC, c.chunk_id ASC
-                LIMIT ?;
-                """,
-                (fts_expr, safe_limit),
-            ).fetchall()
-            return [dict(row) for row in rows]
+            return conn.execute(_SEARCH_CHUNKS_SQL, (fts_expr, safe_limit)).fetchall()
+
+    def search_manual_chunks(self, fts_expr: str, limit: int = 15) -> list[dict[str, Any]]:
+        rows = self._search_manual_chunks_tuples(fts_expr, limit=limit)
+        return [
+            {
+                "chunk_id": r[0],
+                "manual_id": r[1],
+                "section": r[2],
+                "equipment_model": r[3],
+                "content": r[4],
+                "score": r[5],
+            }
+            for r in rows
+        ]
 
     def verify_chunk_ids(self, chunk_ids: list[int]) -> bool:
-        unique_ids = list(dict.fromkeys(chunk_ids))
-        if not unique_ids:
+        n = len(chunk_ids)
+        if n == 0:
             return False
+        if n == 1:
+            with self._lock:
+                row = self._require_conn().execute(_VERIFY_ONE_CHUNK_SQL, (chunk_ids[0],)).fetchone()
+                return row is not None
+        unique_ids = list(dict.fromkeys(chunk_ids))
         with self._lock:
             conn = self._require_conn()
             for start in range(0, len(unique_ids), _SQLITE_IN_BATCH_SIZE):
                 batch = unique_ids[start : start + _SQLITE_IN_BATCH_SIZE]
-                placeholders = ", ".join("?" for _ in batch)
-                sql = f"SELECT COUNT(*) FROM manual_chunks WHERE chunk_id IN ({placeholders});"
-                row = conn.execute(sql, tuple(batch)).fetchone()
+                sql = _verify_chunk_ids_sql(len(batch))
+                row = conn.execute(sql, batch).fetchone()
                 if row is None or int(row[0]) != len(batch):
                     return False
             return True
@@ -338,24 +480,20 @@ class MaintenanceStore:
     def get_log(self, update_id: int) -> dict[str, Any] | None:
         with self._lock:
             conn = self._require_conn()
-            row = conn.execute(
-                """
-                SELECT
-                    update_id,
-                    chat_id,
-                    username,
-                    equipment_id,
-                    fault_code,
-                    symptom,
-                    severity,
-                    raw_text,
-                    created_at
-                FROM maintenance_logs
-                WHERE update_id = ?;
-                """,
-                (update_id,),
-            ).fetchone()
-            return dict(row) if row is not None else None
+            row = conn.execute(_SELECT_LOG_SQL, (update_id,)).fetchone()
+            if row is None:
+                return None
+            return {
+                "update_id": row[0],
+                "chat_id": row[1],
+                "username": row[2],
+                "equipment_id": row[3],
+                "fault_code": row[4],
+                "symptom": row[5],
+                "severity": row[6],
+                "raw_text": row[7],
+                "created_at": row[8],
+            }
 
     def close(self) -> None:
         with self._lock:

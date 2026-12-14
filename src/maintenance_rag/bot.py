@@ -13,6 +13,40 @@ from maintenance_rag.db import MaintenanceStore, _MAX_SQLITE_INT, _MIN_SQLITE_IN
 from maintenance_rag.extractor import extract_maintenance_fields
 from maintenance_rag.rag import answer_query
 
+_COMPACT_ENCODER = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False)
+_COMPACT_ENCODE = _COMPACT_ENCODER.encode
+
+_DEMO_MANUALS = (
+    (
+        "MAN-CNC402",
+        "sec-4.2",
+        (
+            "Fault E-404 (Spindle Overheat): Stop spindle feed immediately, verify coolant "
+            "flow >= 12 L/min, inspect spindle fan relay K4, and allow motor housing to cool "
+            "below 45 C before resetting alarm E-404."
+        ),
+        "CNC-402",
+    ),
+    (
+        "MAN-CNC402",
+        "sec-5.1",
+        (
+            "Fault E-501 (Axis Servo Overload): Check X/Y ballscrew lubrication pressure "
+            "and clear chip accumulation around linear encoder strips."
+        ),
+        "CNC-402",
+    ),
+    (
+        "MAN-PUMP104",
+        "sec-2.3",
+        (
+            "Fault ERR-209 (Cavitation & Pressure Drop): Inspect suction strainer for debris, "
+            "bleed air from housing vent valve, and confirm inlet pressure exceeds 1.4 bar."
+        ),
+        "PUMP-104",
+    ),
+)
+
 
 def _validate_telegram_payload(payload: Any) -> tuple[int, int, str, str]:
     if not isinstance(payload, dict):
@@ -114,34 +148,7 @@ def handle_telegram_update(payload: dict[str, Any], store: MaintenanceStore) -> 
 
 def seed_demo_manuals(store: MaintenanceStore) -> None:
     """Seed deterministic sample industrial manual sections for --demo execution."""
-    store.index_manual_chunk(
-        manual_id="MAN-CNC402",
-        section="sec-4.2",
-        equipment_model="CNC-402",
-        content=(
-            "Fault E-404 (Spindle Overheat): Stop spindle feed immediately, verify coolant "
-            "flow >= 12 L/min, inspect spindle fan relay K4, and allow motor housing to cool "
-            "below 45 C before resetting alarm E-404."
-        ),
-    )
-    store.index_manual_chunk(
-        manual_id="MAN-CNC402",
-        section="sec-5.1",
-        equipment_model="CNC-402",
-        content=(
-            "Fault E-501 (Axis Servo Overload): Check X/Y ballscrew lubrication pressure "
-            "and clear chip accumulation around linear encoder strips."
-        ),
-    )
-    store.index_manual_chunk(
-        manual_id="MAN-PUMP104",
-        section="sec-2.3",
-        equipment_model="PUMP-104",
-        content=(
-            "Fault ERR-209 (Cavitation & Pressure Drop): Inspect suction strainer for debris, "
-            "bleed air from housing vent valve, and confirm inlet pressure exceeds 1.4 bar."
-        ),
-    )
+    store.index_manual_chunks(_DEMO_MANUALS)
 
 
 def _run_demo(store: MaintenanceStore) -> dict[str, Any]:
@@ -179,7 +186,7 @@ def _load_webhook_json(raw_arg: str) -> dict[str, Any]:
     if stripped.startswith("@"):
         file_path = Path(stripped[1:])
         raw_json = file_path.read_text(encoding="utf-8-sig")
-    elif not stripped.startswith("{") and Path(stripped).is_file():
+    elif not stripped.startswith(("{", "[")) and Path(stripped).is_file():
         raw_json = Path(stripped).read_text(encoding="utf-8-sig")
     else:
         raw_json = stripped
@@ -244,10 +251,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 }
     except (OSError, sqlite3.Error, json.JSONDecodeError, ValueError, TypeError) as exc:
         err_payload = {"error": str(exc)}
-        print(json.dumps(err_payload, ensure_ascii=False), file=sys.stderr)
+        print(_COMPACT_ENCODE(err_payload), file=sys.stderr)
         return 2
 
-    print(json.dumps(output, indent=2, ensure_ascii=False))
+    print(_COMPACT_ENCODE(output))
     return 0
 
 
